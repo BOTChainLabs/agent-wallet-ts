@@ -1,0 +1,862 @@
+import {
+  decodeApiError,
+  ErrMissingApiKey,
+  ErrMissingBaseUrl,
+  ErrMissingIdempotencyKey,
+  ErrMissingWalletId,
+  ErrRequestTimeout,
+  ErrWaitTimeout,
+  ErrorCode,
+  isRetryable,
+  mapAccountFundedDeployment,
+  mapDeploymentQuote,
+  WalletApiError,
+  WalletClientError,
+} from "./errors.js";
+import type {
+  AccountFundedDeployment,
+  AllowlistEntry,
+  AllowlistInput,
+  BalanceSummary,
+  ChainSnapshot,
+  CreateWalletInput,
+  CreateWalletResult,
+  DeploymentQuote,
+  RequestOptions,
+  TokenBalanceView,
+  TransferInput,
+  UserOp,
+  WaitForDeploymentOptions,
+  Wallet,
+  WalletClientConfig,
+  WalletDetail,
+} from "./types.js";
+import { DeploymentStatus, RequestSource, UserOpStatus } from "./types.js";
+
+const DEFAULT_HTTP_TIMEOUT_MS = 30_000;
+const DEFAULT_WAIT_TIMEOUT_MS = 5 * 60_000;
+const DEFAULT_POLL_INTERVAL_MS = 2_000;
+const MAX_RESPONSE_BYTES = 1 << 20;
+const HEADER_API_KEY = "X-API-Key";
+const HEADER_IDEMPOTENCY = "Idempotency-Key";
+
+/**
+ * HTTP client for Wallet Service (project API Key).
+ * Does not construct UserOps, hold Owner keys, or expose sponsorship routes.
+ */
+export class WalletClient {
+  readonly #baseUrl: string;
+  readonly #apiKey: string;
+  readonly #fetch: typeof fetch;
+  readonly #defaultTimeoutMs: number;
+
+  constructor(config: WalletClientConfig) {
+    const base = config.baseUrl?.trim() ?? "";
+    if (!base) throw ErrMissingBaseUrl;
+    const key = config.apiKey?.trim() ?? "";
+    if (!key) throw ErrMissingApiKey;
+    this.#baseUrl = base.replace(/\/+$/, "");
+    this.#apiKey = key;
+    this.#fetch = config.fetch ?? globalThis.fetch.bind(globalThis);
+    this.#defaultTimeoutMs =
+      config.defaultTimeoutMs && config.defaultTimeoutMs > 0
+        ? config.defaultTimeoutMs
+        : DEFAULT_HTTP_TIMEOUT_MS;
+  }
+
+  /** Create a counterfactual Kernel wallet (202) or replay (200). */
+  async createWallet(input: CreateWalletInput): Promise<CreateWalletResult> {
+    requireId(input.idempotencyKey, ErrMissingIdempotencyKey);
+    const externalAgentId = input.externalAgentId?.trim() ?? "";
+    if (!externalAgentId) {
+      throw new WalletClientError("wallet: external_agent_id is required");
+    }
+    if (!input.chainId) {
+      throw new WalletClientError("wallet: chain_id is required");
+    }
+    const body: Record<string, unknown> = {
+      external_agent_id: externalAgentId,
+      chain_id: input.chainId,
+    };
+    const identityId = input.identityId?.trim();
+    if (identityId) body.identity_id = identityId;
+    const callbackUrl = input.callbackUrl?.trim();
+    if (callbackUrl) body.callback_url = callbackUrl;
+
+    const raw = await this.#doJson<Record<string, unknown>>(
+      "POST",
+      "/v1/wallets",
+      { idempotencyKey: input.idempotencyKey, body, okStatuses: [200, 202] },
+    );
+    return mapCreateWalletResult(raw);
+  }
+
+  /** Wallet detail including chain snapshot and balance. */
+  async getWallet(
+    walletId: string,
+    request?: RequestOptions,
+  ): Promise<WalletDetail> {
+    requireId(walletId, ErrMissingWalletId);
+    const raw = await this.#doJson<Record<string, unknown>>(
+      "GET",
+      `/v1/wallets/${encodeURIComponent(walletId)}`,
+      { okStatuses: [200], request },
+    );
+    return mapWalletDetail(raw);
+  }
+
+  /** Look up the base Wallet by business id. */
+  async getWalletByExternalId(
+    chainId: number,
+    externalAgentId: string,
+  ): Promise<Wallet> {
+    if (!chainId) {
+      throw new WalletClientError("wallet: chain_id is required");
+    }
+    const id = externalAgentId?.trim() ?? "";
+    if (!id) {
+      throw new WalletClientError("wallet: external_agent_id is required");
+    }
+    const raw = await this.#doJson<Record<string, unknown>>(
+      "GET",
+      `/v1/wallets/by-external-id/${chainId}/${encodeURIComponent(id)}`,
+      { okStatuses: [200] },
+    );
+    return mapWallet(raw);
+  }
+
+  /** Quote self-funded deployment gas. */
+  async getDeploymentQuote(walletId: string): Promise<DeploymentQuote> {
+    requireId(walletId, ErrMissingWalletId);
+    const raw = await this.#doJson<Record<string, unknown>>(
+      "GET",
+      `/v1/wallets/${encodeURIComponent(walletId)}/deployment-quote`,
+      { okStatuses: [200] },
+    );
+    return mapDeploymentQuote(raw);
+  }
+
+  /**
+   * Submit a self-funded deployment UserOp.
+   * Idempotency is header-only; body is always `{}`.
+   */
+  async deployWallet(
+    walletId: string,
+    opts: { idempotencyKey: string },
+  ): Promise<AccountFundedDeployment> {
+    requireId(walletId, ErrMissingWalletId);
+    requireId(opts.idempotencyKey, ErrMissingIdempotencyKey);
+    const raw = await this.#doJson<Record<string, unknown>>(
+      "POST",
+      `/v1/wallets/${encodeURIComponent(walletId)}/deployments`,
+      {
+        idempotencyKey: opts.idempotencyKey,
+        body: {},
+        okStatuses: [200, 202],
+      },
+    );
+    return mapAccountFundedDeployment(raw);
+  }
+
+  /**
+   * Poll getWallet until DEPLOYED or timeout / abort.
+   * When `userOpHash` is set, also observes getUserOperation; submission_unknown
+   * continues waiting — never opens a new deploy.
+   *
+   * The wait deadline and caller `signal` are forwarded into each poll request
+   * (aligned with Go `context.WithTimeout`).
+   */
+  async waitForDeployment(
+    walletId: string,
+    opts: WaitForDeploymentOptions = {},
+  ): Promise<Wallet> {
+    requireId(walletId, ErrMissingWalletId);
+    const timeoutMs =
+      opts.timeoutMs && opts.timeoutMs > 0
+        ? opts.timeoutMs
+        : DEFAULT_WAIT_TIMEOUT_MS;
+    const intervalMs =
+      opts.pollIntervalMs && opts.pollIntervalMs > 0
+        ? opts.pollIntervalMs
+        : DEFAULT_POLL_INTERVAL_MS;
+
+    const deadline = Date.now() + timeoutMs;
+    const parentSignal = opts.signal;
+    const waitController = new AbortController();
+    let waitTimedOut = false;
+
+    const forwardParent = () => {
+      if (!waitController.signal.aborted) {
+        waitController.abort(parentSignal?.reason ?? abortError());
+      }
+    };
+    if (parentSignal) {
+      if (parentSignal.aborted) forwardParent();
+      else parentSignal.addEventListener("abort", forwardParent, { once: true });
+    }
+    const deadlineTimer = setTimeout(() => {
+      waitTimedOut = true;
+      if (!waitController.signal.aborted) {
+        waitController.abort();
+      }
+    }, timeoutMs);
+
+    const checkWaitAbort = (): void => {
+      if (parentSignal?.aborted) throw abortError(parentSignal.reason);
+      if (waitTimedOut || Date.now() >= deadline) throw ErrWaitTimeout;
+      throwIfAborted(waitController.signal);
+    };
+
+    try {
+      for (;;) {
+        checkWaitAbort();
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) throw ErrWaitTimeout;
+
+        const reqOpts: RequestOptions = {
+          signal: waitController.signal,
+          timeoutMs: Math.min(this.#defaultTimeoutMs, remaining),
+        };
+
+        try {
+          const detail = await this.getWallet(walletId, reqOpts);
+          if (detail.deploymentStatus === DeploymentStatus.Deployed) {
+            return stripDetail(detail);
+          }
+        } catch (err) {
+          checkWaitAbort();
+          if (isSentinelError(err, ErrWaitTimeout)) throw ErrWaitTimeout;
+          if (!isRetryable(err)) throw err;
+        }
+
+        const hash = opts.userOpHash?.trim();
+        if (hash) {
+          const opRemaining = deadline - Date.now();
+          if (opRemaining <= 0) throw ErrWaitTimeout;
+          try {
+            const op = await this.getUserOperation(hash, {
+              signal: waitController.signal,
+              timeoutMs: Math.min(this.#defaultTimeoutMs, opRemaining),
+            });
+            if (
+              op.status === UserOpStatus.Failed ||
+              op.status === UserOpStatus.Reverted
+            ) {
+              throw new WalletApiError({
+                status: 200,
+                errorCode: ErrorCode.DeploymentRejected,
+                errorMessage: `deployment user operation ${hash} ended as ${op.status}`,
+              });
+            }
+          } catch (err) {
+            if (
+              err instanceof WalletApiError &&
+              err.errorCode === ErrorCode.DeploymentRejected
+            ) {
+              throw err;
+            }
+            checkWaitAbort();
+            if (isSentinelError(err, ErrWaitTimeout)) throw ErrWaitTimeout;
+            // Transient UserOp fetch — keep polling getWallet.
+          }
+        }
+
+        const sleepMs = Math.min(intervalMs, Math.max(0, deadline - Date.now()));
+        if (sleepMs <= 0) throw ErrWaitTimeout;
+        await sleep(sleepMs, waitController.signal, deadline, parentSignal, () => waitTimedOut);
+      }
+    } finally {
+      clearTimeout(deadlineTimer);
+      parentSignal?.removeEventListener("abort", forwardParent);
+    }
+  }
+
+  async listAllowlist(walletId: string): Promise<AllowlistEntry[]> {
+    requireId(walletId, ErrMissingWalletId);
+    const raw = await this.#doJson<Record<string, unknown>>(
+      "GET",
+      `/v1/wallets/${encodeURIComponent(walletId)}/allowlist`,
+      { okStatuses: [200] },
+    );
+    const entries = raw.entries;
+    if (!Array.isArray(entries)) return [];
+    return entries.map((e) => mapAllowlistEntry(e as Record<string, unknown>));
+  }
+
+  async addAllowlist(
+    walletId: string,
+    input: AllowlistInput,
+  ): Promise<AllowlistEntry> {
+    requireId(walletId, ErrMissingWalletId);
+    requireId(input.idempotencyKey, ErrMissingIdempotencyKey);
+    const address = input.address?.trim() ?? "";
+    const createdBy = input.createdBy?.trim() ?? "";
+    if (!address || !createdBy) {
+      throw new WalletClientError("wallet: address and created_by are required");
+    }
+    const body: Record<string, unknown> = {
+      address,
+      created_by: createdBy,
+    };
+    if (input.chainId) body.chain_id = input.chainId;
+    const actions = input.allowedActions?.trim();
+    if (actions) body.allowed_actions = actions;
+    const label = input.label?.trim();
+    if (label) body.label = label;
+
+    const raw = await this.#doJson<Record<string, unknown>>(
+      "POST",
+      `/v1/wallets/${encodeURIComponent(walletId)}/allowlist`,
+      {
+        idempotencyKey: input.idempotencyKey,
+        body,
+        okStatuses: [200],
+      },
+    );
+    return mapAllowlistEntry(raw);
+  }
+
+  /** Revoke an allowlist entry (idempotent 200 when already revoked). */
+  async removeAllowlist(walletId: string, entryId: string): Promise<void> {
+    requireId(walletId, ErrMissingWalletId);
+    if (!entryId?.trim()) {
+      throw new WalletClientError("wallet: entry id is required");
+    }
+    await this.#doJson<Record<string, unknown>>(
+      "DELETE",
+      `/v1/wallets/${encodeURIComponent(walletId)}/allowlist/${encodeURIComponent(entryId.trim())}`,
+      { okStatuses: [200] },
+    );
+  }
+
+  async transfer(walletId: string, input: TransferInput): Promise<UserOp> {
+    requireId(walletId, ErrMissingWalletId);
+    requireId(input.idempotencyKey, ErrMissingIdempotencyKey);
+    const receiver = input.receiver?.trim() ?? "";
+    const tokenAddress = input.tokenAddress?.trim() ?? "";
+    const amount = input.amount?.trim() ?? "";
+    if (!receiver || !tokenAddress || !amount) {
+      throw new WalletClientError(
+        "wallet: receiver, token_address, and amount are required",
+      );
+    }
+    const src = input.requestSource?.trim() || RequestSource.API;
+    const raw = await this.#doJson<Record<string, unknown>>(
+      "POST",
+      `/v1/wallets/${encodeURIComponent(walletId)}/transfers`,
+      {
+        idempotencyKey: input.idempotencyKey,
+        body: {
+          receiver,
+          token_address: tokenAddress,
+          amount,
+          request_source: src,
+        },
+        okStatuses: [202],
+      },
+    );
+    return mapUserOp(raw);
+  }
+
+  /** Fetch a UserOperation by hash (not a plain tx hash). */
+  async getUserOperation(
+    userOpHash: string,
+    request?: RequestOptions,
+  ): Promise<UserOp> {
+    const hash = userOpHash?.trim() ?? "";
+    if (!hash) {
+      throw new WalletClientError("wallet: user_op_hash is required");
+    }
+    const raw = await this.#doJson<Record<string, unknown>>(
+      "GET",
+      `/v1/user-operations/${encodeURIComponent(hash)}`,
+      { okStatuses: [200], request },
+    );
+    return mapUserOp(raw);
+  }
+
+  async #doJson<T>(
+    method: string,
+    path: string,
+    opts: {
+      idempotencyKey?: string;
+      body?: unknown;
+      okStatuses: number[];
+      request?: RequestOptions;
+    },
+  ): Promise<T> {
+    const headers: Record<string, string> = {
+      Accept: "application/json",
+      [HEADER_API_KEY]: this.#apiKey,
+    };
+    let bodyText: string | undefined;
+    if (opts.body !== undefined) {
+      bodyText = JSON.stringify(opts.body);
+      headers["Content-Type"] = "application/json";
+    }
+    const key = opts.idempotencyKey?.trim();
+    if (key) headers[HEADER_IDEMPOTENCY] = key;
+
+    const parent = opts.request?.signal;
+    const timeoutMs =
+      opts.request?.timeoutMs && opts.request.timeoutMs > 0
+        ? opts.request.timeoutMs
+        : this.#defaultTimeoutMs;
+
+    throwIfAborted(parent);
+
+    const controller = new AbortController();
+    let httpTimedOut = false;
+    let headersReceived = false;
+    let cancelBody: (() => void) | undefined;
+
+    const forwardParent = () => {
+      if (!controller.signal.aborted) {
+        controller.abort(parent?.reason ?? abortError());
+      }
+      cancelBody?.();
+    };
+    if (parent) {
+      if (parent.aborted) forwardParent();
+      else parent.addEventListener("abort", forwardParent, { once: true });
+    }
+
+    // Before headers: abort the fetch signal.
+    // After headers: cancel the body stream only — aborting the request signal
+    // post-response can surface as an undici unhandled AbortError.
+    const timer = setTimeout(() => {
+      httpTimedOut = true;
+      if (!headersReceived) {
+        if (!controller.signal.aborted) controller.abort();
+      } else {
+        cancelBody?.();
+      }
+    }, timeoutMs);
+
+    const mapErr = (err: unknown): Error =>
+      mapTransportAbort(err, {
+        httpTimedOut,
+        parent,
+        signal: controller.signal,
+      });
+
+    try {
+      let res: Response;
+      try {
+        res = await this.#fetch(`${this.#baseUrl}${path}`, {
+          method,
+          headers,
+          body: bodyText,
+          signal: controller.signal,
+        });
+      } catch (err) {
+        throw mapErr(err);
+      }
+      headersReceived = true;
+
+      // Custom fetch may ignore AbortSignal and resolve after the HTTP deadline.
+      // Dispose the body before locking a reader so we never leave a rejected
+      // read promise unhandled.
+      if (httpTimedOut) {
+        void res.body?.cancel().catch(() => undefined);
+        throw ErrRequestTimeout;
+      }
+
+      let buf: string;
+      try {
+        const reading = startReadLimited(res);
+        cancelBody = () => {
+          // Must cancel via the locked reader — res.body.cancel() fails while locked.
+          reading.cancel(ErrRequestTimeout);
+        };
+        // Timeout may fire between the check above and getReader(); cancel and
+        // drain the promise so rejection cannot become unhandledRejection.
+        if (httpTimedOut) {
+          cancelBody();
+          await reading.promise.then(
+            () => undefined,
+            () => undefined,
+          );
+          throw ErrRequestTimeout;
+        }
+        buf = await reading.promise;
+      } catch (err) {
+        throw mapErr(err);
+      } finally {
+        cancelBody = undefined;
+      }
+
+      if (opts.okStatuses.includes(res.status)) {
+        if (!buf) return undefined as T;
+        try {
+          return JSON.parse(buf) as T;
+        } catch (err) {
+          throw new WalletClientError(
+            `wallet: decode response: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      }
+      throw decodeApiError(res.status, buf);
+    } finally {
+      clearTimeout(timer);
+      parent?.removeEventListener("abort", forwardParent);
+    }
+  }
+}
+
+function requireId(v: string | undefined, sentinel: WalletClientError): void {
+  if (!v?.trim()) throw sentinel;
+}
+
+function isAbortError(err: unknown): boolean {
+  return (
+    (err instanceof Error && err.name === "AbortError") ||
+    (typeof DOMException !== "undefined" &&
+      err instanceof DOMException &&
+      err.name === "AbortError")
+  );
+}
+
+function abortError(reason?: unknown): Error {
+  if (reason instanceof Error) return reason;
+  const err = new Error("This operation was aborted");
+  err.name = "AbortError";
+  return err;
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) throw abortError(signal.reason);
+}
+
+function isSentinelError(err: unknown, sentinel: WalletClientError): boolean {
+  return (
+    err === sentinel ||
+    (err instanceof WalletClientError && err.message === sentinel.message)
+  );
+}
+
+function mapTransportAbort(
+  err: unknown,
+  opts: {
+    httpTimedOut: boolean;
+    parent?: AbortSignal;
+    signal: AbortSignal;
+  },
+): Error {
+  if (opts.parent?.aborted) {
+    const reason = opts.parent.reason;
+    if (isSentinelError(reason, ErrWaitTimeout)) return ErrWaitTimeout;
+    return abortError(reason);
+  }
+  if (opts.httpTimedOut) return ErrRequestTimeout;
+  if (opts.signal.aborted) {
+    const reason = opts.signal.reason;
+    if (isSentinelError(reason, ErrWaitTimeout)) return ErrWaitTimeout;
+    if (isSentinelError(reason, ErrRequestTimeout)) return ErrRequestTimeout;
+    if (reason instanceof Error) return reason;
+  }
+  if (isAbortError(err) || isSentinelError(err, ErrRequestTimeout)) {
+    return ErrRequestTimeout;
+  }
+  if (err instanceof WalletClientError || err instanceof WalletApiError) {
+    return err;
+  }
+  return new WalletClientError(
+    `wallet: transport: ${err instanceof Error ? err.message : String(err)}`,
+  );
+}
+
+function sleep(
+  ms: number,
+  waitSignal: AbortSignal,
+  deadline: number,
+  parentSignal: AbortSignal | undefined,
+  isWaitTimedOut: () => boolean,
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (parentSignal?.aborted) {
+      reject(abortError(parentSignal.reason));
+      return;
+    }
+    if (isWaitTimedOut() || Date.now() >= deadline) {
+      reject(ErrWaitTimeout);
+      return;
+    }
+    const remaining = deadline - Date.now();
+    const wait = Math.min(ms, remaining);
+    const timer = setTimeout(() => {
+      cleanup();
+      if (isWaitTimedOut() || Date.now() >= deadline) reject(ErrWaitTimeout);
+      else resolve();
+    }, wait);
+    const onAbort = () => {
+      cleanup();
+      if (parentSignal?.aborted) reject(abortError(parentSignal.reason));
+      else reject(ErrWaitTimeout);
+    };
+    const cleanup = () => {
+      clearTimeout(timer);
+      waitSignal.removeEventListener("abort", onAbort);
+    };
+    waitSignal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+type BodyReadHandle = {
+  promise: Promise<string>;
+  /** Cancel via the locked reader (res.body.cancel() fails while locked). */
+  cancel: (reason?: unknown) => void;
+};
+
+/**
+ * Read up to MAX_RESPONSE_BYTES. getReader() locks the stream, so callers must
+ * cancel via the returned handle — not `res.body.cancel()` — to stop the source
+ * and release the lock.
+ */
+function startReadLimited(res: Response): BodyReadHandle {
+  const stream = res.body;
+  if (!stream) {
+    return {
+      promise: Promise.resolve(""),
+      cancel: () => undefined,
+    };
+  }
+
+  const reader = stream.getReader();
+  let cancelled = false;
+
+  const cancel = (reason?: unknown) => {
+    cancelled = true;
+    void reader.cancel(reason ?? ErrRequestTimeout).catch(() => undefined);
+  };
+
+  const promise = (async () => {
+    try {
+      const chunks: Uint8Array[] = [];
+      let total = 0;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        total += value.byteLength;
+        if (total > MAX_RESPONSE_BYTES) {
+          // Do not await cancel — a hanging custom cancel() must not stall the
+          // caller. Fire-and-forget, then releaseLock in finally.
+          void reader
+            .cancel("wallet: response exceeds size limit")
+            .catch(() => undefined);
+          throw new WalletClientError(
+            `wallet: response exceeds ${MAX_RESPONSE_BYTES} bytes`,
+          );
+        }
+        chunks.push(value);
+      }
+      if (cancelled) throw ErrRequestTimeout;
+      const merged = new Uint8Array(total);
+      let offset = 0;
+      for (const c of chunks) {
+        merged.set(c, offset);
+        offset += c.byteLength;
+      }
+      return new TextDecoder().decode(merged);
+    } finally {
+      try {
+        reader.releaseLock();
+      } catch {
+        // Lock already released after cancel() / close.
+      }
+    }
+  })();
+
+  return { promise, cancel };
+}
+
+function mapCreateWalletResult(raw: Record<string, unknown>): CreateWalletResult {
+  const walletRaw = (raw.wallet ?? {}) as Record<string, unknown>;
+  const result: CreateWalletResult = {
+    wallet: mapWallet(walletRaw),
+    replayed: Boolean(raw.replayed),
+  };
+  const next = raw.next_action;
+  if (next && typeof next === "object") {
+    const n = next as Record<string, unknown>;
+    result.nextAction = {
+      method: str(n.method),
+      path: str(n.path),
+    };
+  }
+  return result;
+}
+
+function mapWallet(raw: Record<string, unknown>): Wallet {
+  const w: Wallet = {
+    walletId: str(raw.wallet_id),
+    projectId: str(raw.project_id),
+    externalAgentId: str(raw.external_agent_id),
+    chainId: num(raw.chain_id),
+    ownerAddress: str(raw.owner_address),
+    accountAddress: str(raw.account_address),
+    deploymentStatus: str(raw.deployment_status),
+    status: str(raw.status),
+    createdAt: str(raw.created_at),
+    updatedAt: str(raw.updated_at),
+  };
+  if ("identity_id" in raw) {
+    w.identityId = raw.identity_id == null ? null : str(raw.identity_id);
+  }
+  if (raw.deployment_gas_policy != null) {
+    w.deploymentGasPolicy = str(raw.deployment_gas_policy);
+  }
+  if ("deploy_tx_hash" in raw) {
+    w.deployTxHash = raw.deploy_tx_hash == null ? null : str(raw.deploy_tx_hash);
+  }
+  return w;
+}
+
+function mapWalletDetail(raw: Record<string, unknown>): WalletDetail {
+  const base = mapWallet(raw);
+  const chainRaw = (raw.chain ?? {}) as Record<string, unknown>;
+  const balanceRaw = (raw.balance ?? {}) as Record<string, unknown>;
+  const detail: WalletDetail = {
+    ...base,
+    chain: mapChainSnapshot(chainRaw),
+    balance: mapBalance(balanceRaw),
+  };
+  if ("gas_funding_tx_hash" in raw) {
+    detail.gasFundingTxHash =
+      raw.gas_funding_tx_hash == null ? null : str(raw.gas_funding_tx_hash);
+  }
+  if ("deployed_at" in raw) {
+    detail.deployedAt = raw.deployed_at == null ? null : str(raw.deployed_at);
+  }
+  if (raw.latest_user_op && typeof raw.latest_user_op === "object") {
+    detail.latestUserOp = mapUserOp(raw.latest_user_op as Record<string, unknown>);
+  } else if ("latest_user_op" in raw) {
+    detail.latestUserOp = null;
+  }
+  return detail;
+}
+
+function stripDetail(detail: WalletDetail): Wallet {
+  return {
+    walletId: detail.walletId,
+    projectId: detail.projectId,
+    externalAgentId: detail.externalAgentId,
+    identityId: detail.identityId,
+    chainId: detail.chainId,
+    ownerAddress: detail.ownerAddress,
+    accountAddress: detail.accountAddress,
+    deploymentStatus: detail.deploymentStatus,
+    deploymentGasPolicy: detail.deploymentGasPolicy,
+    status: detail.status,
+    deployTxHash: detail.deployTxHash,
+    createdAt: detail.createdAt,
+    updatedAt: detail.updatedAt,
+  };
+}
+
+function mapChainSnapshot(raw: Record<string, unknown>): ChainSnapshot {
+  return {
+    chainId: num(raw.chain_id),
+    accountImpl: str(raw.account_impl),
+    accountFactory: str(raw.account_factory),
+    entryPoint: str(raw.entry_point),
+    kernelVersion: str(raw.kernel_version),
+    validatorAddress: str(raw.validator_address),
+    salt: str(raw.salt),
+  };
+}
+
+function mapBalance(raw: Record<string, unknown>): BalanceSummary {
+  const out: BalanceSummary = {};
+  if ("native" in raw) out.native = raw.native == null ? null : str(raw.native);
+  if ("native_spendable" in raw) {
+    out.nativeSpendable =
+      raw.native_spendable == null ? null : str(raw.native_spendable);
+  }
+  if ("gas_reserve" in raw) {
+    out.gasReserve = raw.gas_reserve == null ? null : str(raw.gas_reserve);
+  }
+  if ("fetched_at" in raw) {
+    out.fetchedAt = raw.fetched_at == null ? null : str(raw.fetched_at);
+  }
+  if (typeof raw.unavailable === "string") out.unavailable = raw.unavailable;
+  if (Array.isArray(raw.tokens)) {
+    out.tokens = raw.tokens.map((t) => {
+      const row = t as Record<string, unknown>;
+      const token: TokenBalanceView = {
+        tokenAddress: str(row.token_address),
+      };
+      if (row.symbol != null) token.symbol = str(row.symbol);
+      if ("decimals" in row) {
+        token.decimals = row.decimals == null ? null : num(row.decimals);
+      }
+      if (row.balance != null) token.balance = str(row.balance);
+      if (row.spendable != null) token.spendable = str(row.spendable);
+      if (typeof row.unavailable === "string") token.unavailable = row.unavailable;
+      return token;
+    });
+  }
+  return out;
+}
+
+function mapAllowlistEntry(raw: Record<string, unknown>): AllowlistEntry {
+  const e: AllowlistEntry = {
+    entryId: str(raw.entry_id),
+    walletId: str(raw.wallet_id),
+    chainId: num(raw.chain_id),
+    address: str(raw.address),
+    allowedActions: str(raw.allowed_actions),
+    status: str(raw.status),
+    createdBy: str(raw.created_by),
+    createdAt: str(raw.created_at),
+    updatedAt: str(raw.updated_at),
+  };
+  if ("label" in raw) e.label = raw.label == null ? null : str(raw.label);
+  return e;
+}
+
+function mapUserOp(raw: Record<string, unknown>): UserOp {
+  const op: UserOp = {
+    userOpHash: str(raw.user_op_hash),
+    walletId: str(raw.wallet_id),
+    chainId: num(raw.chain_id),
+    opType: str(raw.op_type),
+    status: str(raw.status),
+    sender: str(raw.sender),
+    attempt: num(raw.attempt) || 0,
+    createdAt: str(raw.created_at),
+    updatedAt: str(raw.updated_at),
+  };
+  if ("nonce" in raw) op.nonce = raw.nonce == null ? null : str(raw.nonce);
+  if ("receiver" in raw)
+    op.receiver = raw.receiver == null ? null : str(raw.receiver);
+  if ("token_address" in raw) {
+    op.tokenAddress = raw.token_address == null ? null : str(raw.token_address);
+  }
+  if ("amount" in raw) op.amount = raw.amount == null ? null : str(raw.amount);
+  if ("bundler_ref" in raw) {
+    op.bundlerRef = raw.bundler_ref == null ? null : str(raw.bundler_ref);
+  }
+  if ("tx_hash" in raw) op.txHash = raw.tx_hash == null ? null : str(raw.tx_hash);
+  if ("block_number" in raw) {
+    op.blockNumber = raw.block_number == null ? null : num(raw.block_number);
+  }
+  if ("gas_cost" in raw)
+    op.gasCost = raw.gas_cost == null ? null : str(raw.gas_cost);
+  if ("last_error" in raw) {
+    op.lastError = raw.last_error == null ? null : str(raw.last_error);
+  }
+  if (raw.submission_unknown === true) op.submissionUnknown = true;
+  return op;
+}
+
+function str(v: unknown): string {
+  return v == null ? "" : String(v);
+}
+
+function num(v: unknown): number {
+  if (typeof v === "number") return v;
+  if (typeof v === "string" && v !== "") return Number(v);
+  return 0;
+}

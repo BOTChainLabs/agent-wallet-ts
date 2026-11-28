@@ -1,0 +1,53 @@
+{
+  "name": "@botchainlabs/agent-wallet",
+  "version": "0.1.0",
+  "description": "BOT Chain server-side wallet SDK (TypeScript) — project API Key, account-funded deploy, allowlist, transfers",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/BOTChainLabs/agent-wallet-ts.git"
+  },
+  "bugs": {
+    "url": "https://github.com/BOTChainLabs/agent-wallet-ts/issues"
+  },
+  "homepage": "https://github.com/BOTChainLabs/agent-wallet-ts#readme",
+  "keywords": [
+    "botchain",
+    "wallet",
+    "erc-4337",
+    "kernel"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "CHANGELOG.md"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "test": "vitest run",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "example:self-funded": "tsx examples/self-funded-deploy.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.8.0",
+    "vitest": "^3.0.0"
+  }
+}
