@@ -1,6 +1,6 @@
 import type { AccountFundedDeployment, DeploymentQuote } from "./types.js";
 
-/** Stable error codes from wallet-external.v1.yaml / W5 §2.2. */
+/** Stable error codes aligned with wallet-external.v1.yaml / W5 §2.2. */
 export const ErrorCode = {
   ProjectAuthRequired: "PROJECT_AUTH_REQUIRED",
   PlatformSponsorshipRequired: "PLATFORM_SPONSORSHIP_REQUIRED",
@@ -24,7 +24,7 @@ export const ErrorCode = {
 
 export type ErrorCode = (typeof ErrorCode)[keyof typeof ErrorCode];
 
-/** Local validation sentinels (before HTTP). */
+/** Local validation sentinel errors (before any HTTP call). */
 export class WalletClientError extends Error {
   constructor(message: string) {
     super(message);
@@ -33,23 +33,24 @@ export class WalletClientError extends Error {
 }
 
 export const ErrMissingApiKey = new WalletClientError(
-  "wallet: API key is required",
+  "wallet: missing API Key",
 );
 export const ErrMissingBaseUrl = new WalletClientError(
-  "wallet: base URL is required",
+  "wallet: missing base URL",
 );
 export const ErrMissingIdempotencyKey = new WalletClientError(
-  "wallet: Idempotency-Key is required",
+  "wallet: missing Idempotency-Key",
 );
 export const ErrMissingWalletId = new WalletClientError(
-  "wallet: wallet id is required",
+  "wallet: missing wallet id",
 );
 export const ErrWaitTimeout = new WalletClientError(
   "wallet: wait for deployment timed out",
 );
 /**
- * Per-request HTTP timeout (headers or body). Safe to retry write ops with the
- * same idempotency key, or re-query. Distinct from caller AbortSignal cancel.
+ * Single HTTP request timeout (response headers or body).
+ * Write ops can safely retry with the same idempotency key, or re-query.
+ * Distinct from caller AbortSignal cancellation.
  */
 export const ErrRequestTimeout = new WalletClientError(
   "wallet: request timed out",
@@ -57,7 +58,7 @@ export const ErrRequestTimeout = new WalletClientError(
 
 /**
  * Wallet Service HTTP error body.
- * Aligned with Go `wallet.APIError` / TS helpers below.
+ * Aligned with Go `wallet.APIError` and the TS helpers below.
  */
 export class WalletApiError extends Error {
   readonly status: number;
@@ -70,7 +71,7 @@ export class WalletApiError extends Error {
    * (e.g. DEPLOYMENT_SUBMISSION_UNAVAILABLE / DEPLOYMENT_REJECTED).
    */
   readonly deployment?: AccountFundedDeployment;
-  /** Raw JSON details when not decoded into quote/deployment. */
+  /** Raw JSON details when not decoded as quote/deployment. */
   readonly details?: unknown;
   readonly body?: string;
 
@@ -104,11 +105,11 @@ export class WalletApiError extends Error {
 }
 
 /**
- * Whether the caller may safely retry with the same idempotency key
- * (or re-query) after backoff. Aligned with Go `IsRetryable`.
+ * Whether the caller may safely retry with the same idempotency key after backoff
+ * (or re-query). Aligned with Go `IsRetryable`.
  *
  * Retryable: 503 estimate/submit unavailable, 5xx, `ErrWaitTimeout`,
- * `ErrRequestTimeout` (HTTP headers or body). Not retryable: caller abort,
+ * `ErrRequestTimeout` (HTTP header or body). Not retryable: caller abort,
  * 4xx business codes (including INSUFFICIENT_GAS_BALANCE / DEPLOYMENT_REJECTED).
  */
 export function isRetryable(err: unknown): boolean {
@@ -146,9 +147,9 @@ export function isInsufficientGasBalance(err: unknown): boolean {
 }
 
 /**
- * 409 DEPLOYMENT_IN_PROGRESS (active deploy UserOp).
+ * 409 DEPLOYMENT_IN_PROGRESS (active deployment UserOp).
  * Replay DeployWallet with the original idempotency key, then wait —
- * do not open a new quote/deploy cycle.
+ * do not start a new quote/deploy.
  */
 export function isDeploymentInProgress(err: unknown): boolean {
   return (
@@ -159,7 +160,7 @@ export function isDeploymentInProgress(err: unknown): boolean {
 
 /**
  * 409 WALLET_ALREADY_DEPLOYED.
- * Re-fetch the wallet; if deployment_status is DEPLOYED, continue without a new deploy.
+ * Re-fetch the wallet; if deployment_status is DEPLOYED, no further deploy is needed.
  */
 export function isWalletAlreadyDeployed(err: unknown): boolean {
   return (
@@ -169,8 +170,8 @@ export function isWalletAlreadyDeployed(err: unknown): boolean {
 }
 
 /**
- * Bundler acceptance was unconfirmed.
- * Prefer continuing waitForDeployment / re-query; do not open a new deploy.
+ * Whether Bundler acceptance is still unknown.
+ * Prefer continuing waitForDeployment / re-query; do not start a new deploy.
  */
 export function isSubmissionUnknown(err: unknown): boolean {
   return (
@@ -208,7 +209,7 @@ export function decodeApiError(status: number, raw: string): WalletApiError {
       }
     }
   } catch {
-    // non-JSON body
+    // Non-JSON response body
   }
 
   if (!errorCode && !errorMessage) {
@@ -242,7 +243,7 @@ function statusText(status: number): string {
   return map[status] ?? `HTTP ${status}`;
 }
 
-/** Used by client response mapping — exported for errors that embed quote/deploy. */
+/** Used by client response mapping; also exported when errors embed quote/deploy. */
 export function mapDeploymentQuote(
   raw: Record<string, unknown>,
 ): DeploymentQuote {
