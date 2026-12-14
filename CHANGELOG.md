@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.1
 
 - Remove public `callbackUrl` from create-wallet input (external projects must not set `callback_url`).
 - Require absolute HTTPS `baseUrl`; opt-in `allowHttpLocalhost` for loopback HTTP only.
