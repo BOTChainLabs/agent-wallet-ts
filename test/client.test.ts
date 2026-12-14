@@ -4,6 +4,9 @@ import {
   ErrorCode,
   ErrMissingApiKey,
   ErrMissingBaseUrl,
+  ErrInvalidBaseUrl,
+  ErrInsecureBaseUrl,
+  ErrRedirectNotAllowed,
   ErrMissingIdempotencyKey,
   ErrRequestTimeout,
   ErrWaitTimeout,
@@ -95,14 +98,71 @@ afterEach(async () => {
   }
 });
 
+function localClient(
+  baseUrl: string,
+  opts: { apiKey?: string; defaultTimeoutMs?: number } = {},
+): WalletClient {
+  return new WalletClient({
+    baseUrl,
+    apiKey: opts.apiKey ?? "k",
+    allowHttpLocalhost: true,
+    defaultTimeoutMs: opts.defaultTimeoutMs,
+  });
+}
+
 describe("WalletClient config", () => {
   it("requires baseUrl and apiKey", () => {
     expect(() => new WalletClient({ baseUrl: "", apiKey: "k" })).toThrow(
       ErrMissingBaseUrl,
     );
-    expect(() => new WalletClient({ baseUrl: "https://example", apiKey: "" })).toThrow(
+    expect(() => new WalletClient({ baseUrl: "https://example.com", apiKey: "" })).toThrow(
       ErrMissingApiKey,
     );
+  });
+
+  it("requires absolute https unless allowHttpLocalhost on loopback", () => {
+    expect(() => new WalletClient({ baseUrl: "not-a-url", apiKey: "k" })).toThrow(
+      ErrInvalidBaseUrl,
+    );
+    expect(
+      () =>
+        new WalletClient({
+          baseUrl: "https://wallet.example/gateway?env=prod",
+          apiKey: "k",
+        }),
+    ).toThrow(ErrInvalidBaseUrl);
+    expect(
+      () =>
+        new WalletClient({
+          baseUrl: "https://wallet.example/gateway?",
+          apiKey: "k",
+        }),
+    ).toThrow(ErrInvalidBaseUrl);
+    expect(
+      () => new WalletClient({ baseUrl: "http://wallet.example", apiKey: "k" }),
+    ).toThrow(ErrInsecureBaseUrl);
+    expect(
+      () => new WalletClient({ baseUrl: "http://127.0.0.1:8085", apiKey: "k" }),
+    ).toThrow(ErrInsecureBaseUrl);
+    expect(
+      () =>
+        new WalletClient({
+          baseUrl: "http://127.0.0.1:8085",
+          apiKey: "k",
+          allowHttpLocalhost: true,
+        }),
+    ).not.toThrow();
+    expect(
+      () =>
+        new WalletClient({
+          baseUrl: "http://localhost:8085",
+          apiKey: "k",
+          allowHttpLocalhost: true,
+        }),
+    ).not.toThrow();
+    expect(
+      () => new WalletClient({ baseUrl: "https://wallet-api.example", apiKey: "k" }),
+    ).not.toThrow();
   });
 });
 
@@ -117,6 +177,7 @@ describe("createWallet", () => {
       const body = JSON.parse(await readBody(req)) as Record<string, unknown>;
       expect(body.external_agent_id).toBe("agent_1");
       expect(body.chain_id).toBe(968);
+      expect(body).not.toHaveProperty("callback_url");
       const replayed = sawKeys.length > 1;
       json(res, replayed ? 200 : 202, {
         wallet: walletBase,
@@ -129,7 +190,7 @@ describe("createWallet", () => {
     });
     closes.push(srv.close);
 
-    const c = new WalletClient({ baseUrl: srv.baseUrl, apiKey: "test-key" });
+    const c = localClient(srv.baseUrl, { apiKey: "test-key" });
     const input = {
       externalAgentId: "agent_1",
       chainId: 968,
@@ -147,7 +208,7 @@ describe("createWallet", () => {
   });
 
   it("requires idempotencyKey locally", async () => {
-    const c = new WalletClient({ baseUrl: "https://example", apiKey: "k" });
+    const c = new WalletClient({ baseUrl: "https://example.com", apiKey: "k" });
     await expect(
       c.createWallet({
         externalAgentId: "a",
@@ -155,6 +216,29 @@ describe("createWallet", () => {
         idempotencyKey: "",
       }),
     ).rejects.toThrow(ErrMissingIdempotencyKey);
+  });
+});
+
+describe("transport redirects", () => {
+  it("blocks redirects before the next hop receives X-API-Key", async () => {
+    let hop2Hits = 0;
+    const hop2 = await withServer((req, res) => {
+      hop2Hits += 1;
+      expect(req.headers["x-api-key"]).toBeUndefined();
+      json(res, 200, walletBase);
+    });
+    closes.push(hop2.close);
+
+    const hop1 = await withServer((_req, res) => {
+      res.statusCode = 302;
+      res.setHeader("Location", `${hop2.baseUrl}/v1/wallets/wlt_1`);
+      res.end();
+    });
+    closes.push(hop1.close);
+
+    const c = localClient(hop1.baseUrl, { apiKey: "secret-key" });
+    await expect(c.getWallet("wlt_1")).rejects.toThrow(ErrRedirectNotAllowed);
+    expect(hop2Hits).toBe(0);
   });
 });
 
@@ -190,7 +274,7 @@ describe("getWallet / quote / byExternalId", () => {
     });
     closes.push(srv.close);
 
-    const c = new WalletClient({ baseUrl: srv.baseUrl, apiKey: "k" });
+    const c = localClient(srv.baseUrl);
     const detail = await c.getWallet("wlt_1");
     expect(detail.walletId).toBe("wlt_1");
     expect(detail.chain.entryPoint).toBe("0xe");
@@ -227,7 +311,7 @@ describe("deployWallet", () => {
     });
     closes.push(srv.close);
 
-    const c = new WalletClient({ baseUrl: srv.baseUrl, apiKey: "k" });
+    const c = localClient(srv.baseUrl);
     const err = await c
       .deployWallet("wlt_1", { idempotencyKey: "idem-deploy" })
       .then(
@@ -251,7 +335,7 @@ describe("deployWallet", () => {
       });
     });
     closes.push(srv.close);
-    const c = new WalletClient({ baseUrl: srv.baseUrl, apiKey: "k" });
+    const c = localClient(srv.baseUrl);
     const first = await c.deployWallet("wlt_1", { idempotencyKey: "same-key" });
     const second = await c.deployWallet("wlt_1", { idempotencyKey: "same-key" });
     expect(first.userOpHash).toBe(second.userOpHash);
@@ -276,11 +360,7 @@ describe("deployWallet", () => {
     });
     closes.push(srv.close);
 
-    const c = new WalletClient({
-      baseUrl: srv.baseUrl,
-      apiKey: "k",
-      defaultTimeoutMs: 40,
-    });
+    const c = localClient(srv.baseUrl, { defaultTimeoutMs: 40 });
     const firstErr = await c
       .deployWallet("wlt_1", { idempotencyKey: "idem-timeout-recover" })
       .then(
@@ -309,7 +389,7 @@ describe("deployWallet", () => {
     });
 
     const c = new WalletClient({
-      baseUrl: "http://wallet.test",
+      baseUrl: "https://wallet.test",
       apiKey: "k",
       defaultTimeoutMs: 40,
       fetch: async () =>
@@ -349,7 +429,7 @@ describe("deployWallet", () => {
     });
 
     const c = new WalletClient({
-      baseUrl: "http://wallet.test",
+      baseUrl: "https://wallet.test",
       apiKey: "k",
       defaultTimeoutMs: 5_000,
       fetch: async () =>
@@ -376,7 +456,7 @@ describe("deployWallet", () => {
 
     try {
       const c = new WalletClient({
-        baseUrl: "http://wallet.test",
+        baseUrl: "https://wallet.test",
         apiKey: "k",
         defaultTimeoutMs: 30,
         // Ignores AbortSignal; resolves after the client deadline.
@@ -437,7 +517,7 @@ describe("deployWallet", () => {
       });
     });
     closes.push(srv.close);
-    const c = new WalletClient({ baseUrl: srv.baseUrl, apiKey: "k" });
+    const c = localClient(srv.baseUrl);
     const err = await c
       .deployWallet("wlt_1", { idempotencyKey: "k1" })
       .then(
@@ -456,7 +536,7 @@ describe("deployWallet", () => {
       });
     });
     closes.push(srv.close);
-    const c = new WalletClient({ baseUrl: srv.baseUrl, apiKey: "k" });
+    const c = localClient(srv.baseUrl);
     const err = await c
       .deployWallet("wlt_1", { idempotencyKey: "k1" })
       .then(
@@ -484,7 +564,7 @@ describe("waitForDeployment", () => {
     });
     closes.push(srv.close);
 
-    const c = new WalletClient({ baseUrl: srv.baseUrl, apiKey: "k" });
+    const c = localClient(srv.baseUrl);
     const start = Date.now();
     await expect(
       c.waitForDeployment("wlt_1", {
@@ -509,7 +589,7 @@ describe("waitForDeployment", () => {
     closes.push(srv.close);
 
     const ac = new AbortController();
-    const c = new WalletClient({ baseUrl: srv.baseUrl, apiKey: "k" });
+    const c = localClient(srv.baseUrl);
     const pending = c.waitForDeployment("wlt_1", {
       timeoutMs: 5_000,
       pollIntervalMs: 5,
@@ -552,7 +632,7 @@ describe("waitForDeployment", () => {
     });
     closes.push(srv.close);
 
-    const c = new WalletClient({ baseUrl: srv.baseUrl, apiKey: "k" });
+    const c = localClient(srv.baseUrl);
     const got = await c.waitForDeployment("wlt_1", {
       userOpHash: "0xop",
       pollIntervalMs: 10,
@@ -572,7 +652,7 @@ describe("waitForDeployment", () => {
     });
     closes.push(srv.close);
 
-    const c = new WalletClient({ baseUrl: srv.baseUrl, apiKey: "k" });
+    const c = localClient(srv.baseUrl);
     const start = Date.now();
     await expect(
       c.waitForDeployment("wlt_1", {
@@ -596,7 +676,7 @@ describe("waitForDeployment", () => {
 
     const ac = new AbortController();
     ac.abort();
-    const c = new WalletClient({ baseUrl: srv.baseUrl, apiKey: "k" });
+    const c = localClient(srv.baseUrl);
     await expect(
       c.waitForDeployment("wlt_1", {
         timeoutMs: 60_000,
@@ -692,7 +772,7 @@ describe("allowlist / transfer / getUserOperation", () => {
     });
     closes.push(srv.close);
 
-    const c = new WalletClient({ baseUrl: srv.baseUrl, apiKey: "k" });
+    const c = localClient(srv.baseUrl);
     const entry = await c.addAllowlist("wlt_1", {
       address: "0xReceiver00000000000000000000000000000001",
       createdBy: "demo",

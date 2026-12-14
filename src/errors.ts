@@ -38,6 +38,15 @@ export const ErrMissingApiKey = new WalletClientError(
 export const ErrMissingBaseUrl = new WalletClientError(
   "wallet: missing base URL",
 );
+export const ErrInvalidBaseUrl = new WalletClientError(
+  "wallet: base URL must be an absolute http(s) URL without a query string",
+);
+export const ErrInsecureBaseUrl = new WalletClientError(
+  "wallet: base URL must use https (or allowHttpLocalhost for loopback http)",
+);
+export const ErrRedirectNotAllowed = new WalletClientError(
+  "wallet: HTTP redirect is not allowed",
+);
 export const ErrMissingIdempotencyKey = new WalletClientError(
   "wallet: missing Idempotency-Key",
 );

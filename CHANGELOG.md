@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Remove public `callbackUrl` from create-wallet input (external projects must not set `callback_url`).
+- Require absolute HTTPS `baseUrl`; opt-in `allowHttpLocalhost` for loopback HTTP only.
+- Reject `baseUrl` values that include a query string (path join would otherwise absorb `/v1/...` into the query).
+- Default fetch uses `redirect: "error"`; maps redirect failures to `ErrRedirectNotAllowed`.
+
 ## 0.1.0
 
 - Initial release, aligned with `wallet-external.v1.yaml` `0.1.0` and `agent-wallet-go` v0.1.0.

@@ -68,10 +68,20 @@ export const ChainId = {
 export type WalletClientConfig = {
   baseUrl: string;
   apiKey: string;
-  /** Injected fetch (defaults to global `fetch`). */
+  /**
+   * Injected fetch (defaults to global `fetch`).
+   * Custom implementations must refuse redirects the same way the default
+   * path does (`redirect: "error"`); the SDK cannot stop a custom fetch from
+   * forwarding `X-API-Key` to a next hop.
+   */
   fetch?: typeof fetch;
   /** Per-request HTTP timeout in ms (default 30_000). Separate from waitForDeployment timeout. */
   defaultTimeoutMs?: number;
+  /**
+   * Permit `http://` only for localhost / loopback hosts.
+   * Production `baseUrl` must be absolute `https://`.
+   */
+  allowHttpLocalhost?: boolean;
 };
 
 /** Optional per-call HTTP controls (passed through to fetch + body read). */
@@ -81,12 +91,14 @@ export type RequestOptions = {
   timeoutMs?: number;
 };
 
-/** Body for POST /v1/wallets. `idempotencyKey` is required (header); SDK never invents one. */
+/**
+ * Body for POST /v1/wallets. `idempotencyKey` is required (header); SDK never invents one.
+ * External projects must not send `callback_url`; the field is not exposed.
+ */
 export type CreateWalletInput = {
   externalAgentId: string;
   chainId: number;
   identityId?: string;
-  callbackUrl?: string;
   idempotencyKey: string;
 };
 

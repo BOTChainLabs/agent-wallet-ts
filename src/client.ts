@@ -1,9 +1,12 @@
 import {
   decodeApiError,
+  ErrInsecureBaseUrl,
+  ErrInvalidBaseUrl,
   ErrMissingApiKey,
   ErrMissingBaseUrl,
   ErrMissingIdempotencyKey,
   ErrMissingWalletId,
+  ErrRedirectNotAllowed,
   ErrRequestTimeout,
   ErrWaitTimeout,
   ErrorCode,
@@ -51,11 +54,12 @@ export class WalletClient {
   readonly #defaultTimeoutMs: number;
 
   constructor(config: WalletClientConfig) {
-    const base = config.baseUrl?.trim() ?? "";
-    if (!base) throw ErrMissingBaseUrl;
+    this.#baseUrl = normalizeBaseUrl(
+      config.baseUrl,
+      Boolean(config.allowHttpLocalhost),
+    );
     const key = config.apiKey?.trim() ?? "";
     if (!key) throw ErrMissingApiKey;
-    this.#baseUrl = base.replace(/\/+$/, "");
     this.#apiKey = key;
     this.#fetch = config.fetch ?? globalThis.fetch.bind(globalThis);
     this.#defaultTimeoutMs =
@@ -80,8 +84,6 @@ export class WalletClient {
     };
     const identityId = input.identityId?.trim();
     if (identityId) body.identity_id = identityId;
-    const callbackUrl = input.callbackUrl?.trim();
-    if (callbackUrl) body.callback_url = callbackUrl;
 
     const raw = await this.#doJson<Record<string, unknown>>(
       "POST",
@@ -448,9 +450,11 @@ export class WalletClient {
           headers,
           body: bodyText,
           signal: controller.signal,
+          // Refuse redirects so X-API-Key is never forwarded to a next hop.
+          redirect: "error",
         });
       } catch (err) {
-        throw mapErr(err);
+        throw mapRedirectOrTransport(err, mapErr);
       }
       headersReceived = true;
 
@@ -506,6 +510,88 @@ export class WalletClient {
 
 function requireId(v: string | undefined, sentinel: WalletClientError): void {
   if (!v?.trim()) throw sentinel;
+}
+
+/** Absolute https URL, or http on loopback when allowHttpLocalhost is set. */
+function normalizeBaseUrl(
+  raw: string | undefined,
+  allowHttpLocalhost: boolean,
+): string {
+  const base = raw?.trim() ?? "";
+  if (!base) throw ErrMissingBaseUrl;
+  // Reject query strings before URL normalization: requests join baseUrl+path,
+  // so ?env=prod/v1/wallets would keep pathname /gateway. Check the raw string
+  // because URL() drops a trailing empty "?".
+  if (base.includes("?")) {
+    throw ErrInvalidBaseUrl;
+  }
+  let u: URL;
+  try {
+    u = new URL(base);
+  } catch {
+    throw ErrInvalidBaseUrl;
+  }
+  if (!u.protocol || !u.host || u.username || u.password) {
+    throw ErrInvalidBaseUrl;
+  }
+  const protocol = u.protocol.toLowerCase();
+  if (protocol === "https:") {
+    // ok
+  } else if (protocol === "http:") {
+    if (!allowHttpLocalhost || !isLoopbackHost(u.hostname)) {
+      throw ErrInsecureBaseUrl;
+    }
+  } else {
+    throw ErrInvalidBaseUrl;
+  }
+  u.hash = "";
+  return u.toString().replace(/\/+$/, "");
+}
+
+function isLoopbackHost(host: string): boolean {
+  const h = host.trim().toLowerCase();
+  if (!h) return false;
+  if (h === "localhost") return true;
+  // Strip IPv6 brackets if present (URL.hostname usually already does).
+  const bare = h.startsWith("[") && h.endsWith("]") ? h.slice(1, -1) : h;
+  if (bare === "::1") return true;
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(bare);
+  if (!m) return false;
+  const octets = m.slice(1).map(Number);
+  if (octets.some((n) => n > 255)) return false;
+  return octets[0] === 127;
+}
+
+function mapRedirectOrTransport(
+  err: unknown,
+  mapErr: (err: unknown) => Error,
+): Error {
+  if (isRedirectFetchError(err)) return ErrRedirectNotAllowed;
+  return mapErr(err);
+}
+
+/**
+ * Node undici wraps redirect:"error" as TypeError("fetch failed") with
+ * cause.message "unexpected redirect". Browsers may put "redirect" on the
+ * top-level TypeError message.
+ */
+function isRedirectFetchError(err: unknown): boolean {
+  let cur: unknown = err;
+  for (let i = 0; i < 4 && cur != null; i++) {
+    if (cur instanceof Error) {
+      const msg = cur.message.toLowerCase();
+      if (
+        msg.includes("redirect") ||
+        msg.includes("redirect mode is set to error")
+      ) {
+        return true;
+      }
+      cur = (cur as Error & { cause?: unknown }).cause;
+      continue;
+    }
+    break;
+  }
+  return false;
 }
 
 function isAbortError(err: unknown): boolean {

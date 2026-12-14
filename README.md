@@ -14,7 +14,7 @@ Aligned with [`agent-wallet-go`](../agent-wallet-go/) on method surface and erro
 ## Install
 
 ```bash
-npm install @botchainlabs/agent-wallet@0.1.0
+npm install @botchainlabs/agent-wallet@0.1.1
 ```
 
 Requires **Node.js ≥ 20** (native `fetch`).
@@ -40,7 +40,7 @@ const created = await client.createWallet({
 });
 ```
 
-Write operations (create / account-funded deploy / allowlist / transfer) **must** supply an idempotency key. Omitting it throws locally; the SDK **never** generates one silently.
+Write operations that create side effects with ambiguous retry semantics (create / account-funded deploy / **add** allowlist / transfer) **must** supply an idempotency key. Omitting it throws locally; the SDK **never** generates one silently. `removeAllowlist` is exempt: it has no idempotency-key parameter; repeating DELETE on an already-`REVOKED` entry still returns 200 (natural idempotency by `entryId` + target status).
 
 ### Account-funded deploy
 
@@ -105,6 +105,9 @@ The example uses a stable `EXTERNAL_AGENT_ID` and per-step idempotency keys (see
 ## Security
 
 - Keep `WALLET_API_KEY` in backend env / secret storage only — never in browsers or mobile apps.
+- `baseUrl` must be absolute `https://`. Local `http://` is only allowed with `allowHttpLocalhost` on loopback hosts (`localhost` / `127.0.0.0/8` / `::1`).
+- Default requests use `redirect: "error"` so `X-API-Key` is not forwarded to a next hop. Injected `fetch` implementations must enforce the same policy.
+- `CreateWalletInput` does not expose `callbackUrl`; external projects must omit `callback_url` server-side as well.
 - Examples use `.env` (gitignored); `.env.example` has variable names only.
 - The SDK does not log the API Key by default.
 
