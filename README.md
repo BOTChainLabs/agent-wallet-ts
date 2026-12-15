@@ -1,6 +1,6 @@
 # agent-wallet-ts
 
-BOT Chain **server-side wallet SDK** (TypeScript / Node). Your project backend holds a project API Key and calls Wallet Service for counterfactual wallet creation, deployment quotes, account-funded deploy, allowlist, and restricted transfers.
+BOT Chain **server-side wallet SDK** (TypeScript / Node). Your project backend holds a project API Key and calls Wallet Service for counterfactual wallet creation, deployment quotes, account-funded deploy, allowlist, restricted transfers, and related wallet admin APIs (`auth-mode`, resource-control assertions, payment readiness).
 
 Owner private keys stay with the platform Key Worker. This SDK **does not accept or store** Owner keys, and it does not build UserOperations or estimate gas itself. Signing and on-chain submission are done by Wallet API.
 
@@ -73,6 +73,8 @@ For `submission_unknown` / `DEPLOYMENT_SUBMISSION_UNAVAILABLE`: keep calling `wa
 | `isDeploymentInProgress(err)` | 409; active deploy — replay with the original deploy key, then wait |
 | `isWalletAlreadyDeployed(err)` | 409; already deployed — re-`getWallet` and continue |
 | `isSubmissionUnknown(err)` | Whether Bundler acceptance is still unknown |
+| `isFundRequired(err)` | 422 `FUND_REQUIRED` (need USDT / BOT for setup) |
+| `isLegacyPaymentForbidden(err)` | protected wallet blocked a legacy payment write |
 
 Distinguish `user_op_hash` (ERC-4337) from `tx_hash` (on-chain transaction). HTTP failures are `WalletApiError` (`status` / `errorCode` / `details`).
 
@@ -88,8 +90,12 @@ Distinguish `user_op_hash` (ERC-4337) from `tx_hash` (on-chain transaction). HTT
 | `waitForDeployment` | Polls `getWallet` (optionally also UserOp) |
 | `listAllowlist` / `addAllowlist` / `removeAllowlist` | Allowlist |
 | `transfer` / `getUserOperation` | Transfer and UserOp lookup |
+| `getAuthMode` / `setAuthMode` | `GET` / `PUT .../auth-mode` |
+| `createResourceControlAssertion` | `POST /v1/auth-resource-control-assertions` |
+| `ensurePaymentReadiness` | `POST .../payment-readiness` (200 READY / 202 setup) |
+| `createPermit2Approval` | `POST .../payment-setup/permit2-approval` |
 
-Out of scope: platform-sponsored `provision` / `POST .../deploy`, and the six AgentPay payment endpoints. Contract: `wallet-service/docs/openapi/wallet-external.v1.yaml` (`0.1.0`).
+Out of scope: platform-sponsored `provision` / `POST .../deploy`, AgentPay payment endpoints (`payment-approvals` / `payment-authorizations` / x402), and Auth payment signing / product intents (use the Auth SDK). How to bind a platform wallet to Auth is documented in Auth’s control-plane guide, not here. Contract: `wallet-service` live handlers + `docs/openapi/wallet-external.v1.yaml` (`0.1.0`; auth-mode / assertions / readiness may lag OpenAPI).
 
 ## Example
 

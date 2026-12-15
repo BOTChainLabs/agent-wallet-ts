@@ -20,12 +20,20 @@ import type {
   AccountFundedDeployment,
   AllowlistEntry,
   AllowlistInput,
+  AuthModeView,
   BalanceSummary,
   ChainSnapshot,
+  CreatePermit2ApprovalInput,
+  CreatePermit2ApprovalResult,
+  CreateResourceControlAssertionInput,
   CreateWalletInput,
+  ResourceControlAssertionResult,
   CreateWalletResult,
   DeploymentQuote,
+  PaymentReadinessInput,
+  PaymentReadinessResult,
   RequestOptions,
+  SetAuthModeInput,
   TokenBalanceView,
   TransferInput,
   UserOp,
@@ -34,7 +42,12 @@ import type {
   WalletClientConfig,
   WalletDetail,
 } from "./types.js";
-import { DeploymentStatus, RequestSource, UserOpStatus } from "./types.js";
+import {
+  DeploymentStatus,
+  Permit2ApprovalPolicy,
+  RequestSource,
+  UserOpStatus,
+} from "./types.js";
 
 const DEFAULT_HTTP_TIMEOUT_MS = 30_000;
 const DEFAULT_WAIT_TIMEOUT_MS = 5 * 60_000;
@@ -375,6 +388,159 @@ export class WalletClient {
       { okStatuses: [200], request },
     );
     return mapUserOp(raw);
+  }
+
+  /** Wallet protection mode (LEGACY / AGENT_AUTH_REQUIRED). */
+  async getAuthMode(walletId: string): Promise<AuthModeView> {
+    requireId(walletId, ErrMissingWalletId);
+    const raw = await this.#doJson<Record<string, unknown>>(
+      "GET",
+      `/v1/wallets/${encodeURIComponent(walletId)}/auth-mode`,
+      { okStatuses: [200] },
+    );
+    return mapAuthModeView(raw);
+  }
+
+  /**
+   * Update wallet protection mode. Always expects HTTP 200.
+   * `idempotencyKey` is required; SDK never invents one.
+   * Setting LEGACY requires `confirmation: "DISABLE_AGENT_AUTH"` (server-enforced).
+   * This is pre-binding wallet admin state — not Auth SwitchToAuthPaymentMode.
+   */
+  async setAuthMode(input: SetAuthModeInput): Promise<AuthModeView> {
+    requireId(input.walletId, ErrMissingWalletId);
+    requireId(input.idempotencyKey, ErrMissingIdempotencyKey);
+    const authMode = input.authMode?.trim() ?? "";
+    if (!authMode) {
+      throw new WalletClientError("wallet: auth_mode is required");
+    }
+    const body: Record<string, unknown> = {
+      auth_mode: authMode,
+      reason: input.reason?.trim() ?? "",
+    };
+    const confirmation = input.confirmation?.trim();
+    if (confirmation) body.confirmation = confirmation;
+
+    const raw = await this.#doJson<Record<string, unknown>>(
+      "PUT",
+      `/v1/wallets/${encodeURIComponent(input.walletId)}/auth-mode`,
+      {
+        idempotencyKey: input.idempotencyKey,
+        body,
+        okStatuses: [200],
+      },
+    );
+    return mapAuthModeView(raw);
+  }
+
+  /**
+   * Issue a resource-control assertion for Auth CreateBinding.
+   * Path is global `/v1/auth-resource-control-assertions` (not under `/wallets/{id}`).
+   * Expects 201 on first success and 200 on idempotent replay.
+   * Uses project X-API-Key only — never Controller Key or Runtime signing headers.
+   */
+  async createResourceControlAssertion(
+    input: CreateResourceControlAssertionInput,
+  ): Promise<ResourceControlAssertionResult> {
+    requireId(input.idempotencyKey, ErrMissingIdempotencyKey);
+    const challengeToken = input.challengeToken?.trim() ?? "";
+    if (!challengeToken) {
+      throw new WalletClientError("wallet: challenge_token is required");
+    }
+    const raw = await this.#doJson<Record<string, unknown>>(
+      "POST",
+      "/v1/auth-resource-control-assertions",
+      {
+        idempotencyKey: input.idempotencyKey,
+        body: {
+          challenge_token: challengeToken,
+          resource: input.resource,
+          grant: input.grant,
+          grant_limits: input.grantLimits,
+        },
+        okStatuses: [200, 201],
+      },
+    );
+    return mapResourceControlAssertion(raw);
+  }
+
+  /**
+   * Check DEPLOYED + payment allowlist + Permit2 allowance (may submit Approve).
+   * Prefer calling before `setAuthMode("AGENT_AUTH_REQUIRED")`.
+   * READY → 200; SETUP_IN_PROGRESS → 202 (both are success responses here).
+   * `idempotencyKey` must be `canonicalPaymentReadyKey(...)`; SDK never invents one.
+   */
+  async ensurePaymentReadiness(
+    input: PaymentReadinessInput,
+  ): Promise<PaymentReadinessResult> {
+    requireId(input.walletId, ErrMissingWalletId);
+    requireId(input.idempotencyKey, ErrMissingIdempotencyKey);
+    if (!input.chainId) {
+      throw new WalletClientError("wallet: chain_id is required");
+    }
+    const asset = input.asset?.trim() ?? "";
+    const receiver = input.receiver?.trim() ?? "";
+    if (!asset || !receiver) {
+      throw new WalletClientError("wallet: asset and receiver are required");
+    }
+    const raw = await this.#doJson<Record<string, unknown>>(
+      "POST",
+      `/v1/wallets/${encodeURIComponent(input.walletId)}/payment-readiness`,
+      {
+        idempotencyKey: input.idempotencyKey,
+        body: {
+          chain_id: input.chainId,
+          asset,
+          receiver,
+        },
+        okStatuses: [200, 202],
+      },
+    );
+    return mapPaymentReadiness(raw);
+  }
+
+  /**
+   * Submit a Permit2 Approve UserOp for the configured USDT allowance.
+   * Prefer `ensurePaymentReadiness` when you only need readiness; use this when
+   * you need the UserOp explicitly.
+   * First success → 202; idempotent replay → 200.
+   * `idempotencyKey` must be `canonicalPermit2SetupKey(...)`.
+   * Do this before `setAuthMode("AGENT_AUTH_REQUIRED")` when performing explicit setup.
+   */
+  async createPermit2Approval(
+    input: CreatePermit2ApprovalInput,
+  ): Promise<CreatePermit2ApprovalResult> {
+    requireId(input.walletId, ErrMissingWalletId);
+    requireId(input.idempotencyKey, ErrMissingIdempotencyKey);
+    if (!input.chainId) {
+      throw new WalletClientError("wallet: chain_id is required");
+    }
+    const payerProjectId = input.payerProjectId?.trim() ?? "";
+    const asset = input.asset?.trim() ?? "";
+    const approvalId = input.approvalId?.trim() ?? "";
+    if (!payerProjectId || !asset || !approvalId) {
+      throw new WalletClientError(
+        "wallet: payer_project_id, asset, and approval_id are required",
+      );
+    }
+    const approvalPolicy =
+      input.approvalPolicy?.trim() || Permit2ApprovalPolicy;
+    const raw = await this.#doJson<Record<string, unknown>>(
+      "POST",
+      `/v1/wallets/${encodeURIComponent(input.walletId)}/payment-setup/permit2-approval`,
+      {
+        idempotencyKey: input.idempotencyKey,
+        body: {
+          payer_project_id: payerProjectId,
+          chain_id: input.chainId,
+          asset,
+          approval_policy: approvalPolicy,
+          approval_id: approvalId,
+        },
+        okStatuses: [200, 202],
+      },
+    );
+    return mapPermit2ApprovalResult(raw);
   }
 
   async #doJson<T>(
@@ -935,6 +1101,62 @@ function mapUserOp(raw: Record<string, unknown>): UserOp {
   }
   if (raw.submission_unknown === true) op.submissionUnknown = true;
   return op;
+}
+
+function mapAuthModeView(raw: Record<string, unknown>): AuthModeView {
+  return {
+    walletId: str(raw.wallet_id),
+    authMode: str(raw.auth_mode),
+    authModeSource: str(raw.auth_mode_source),
+    updatedAt: raw.updated_at == null ? null : str(raw.updated_at),
+    replayed: Boolean(raw.replayed),
+  };
+}
+
+function mapResourceControlAssertion(
+  raw: Record<string, unknown>,
+): ResourceControlAssertionResult {
+  return {
+    resourceControlAssertion: str(raw.resource_control_assertion),
+    resource: asRecord(raw.resource),
+    grant: asRecord(raw.grant),
+    grantLimits: asRecord(raw.grant_limits),
+    expiresAt: str(raw.expires_at),
+    replayed: Boolean(raw.replayed),
+  };
+}
+
+function mapPaymentReadiness(
+  raw: Record<string, unknown>,
+): PaymentReadinessResult {
+  const out: PaymentReadinessResult = {
+    status: str(raw.status),
+  };
+  if (raw.user_op_hash != null && str(raw.user_op_hash) !== "") {
+    out.userOpHash = str(raw.user_op_hash);
+  }
+  if (raw.replayed === true) out.replayed = true;
+  return out;
+}
+
+function mapPermit2ApprovalResult(
+  raw: Record<string, unknown>,
+): CreatePermit2ApprovalResult {
+  const opRaw =
+    raw.user_operation && typeof raw.user_operation === "object"
+      ? (raw.user_operation as Record<string, unknown>)
+      : {};
+  return {
+    userOperation: mapUserOp(opRaw),
+    replayed: Boolean(raw.replayed),
+  };
+}
+
+function asRecord(v: unknown): Record<string, unknown> {
+  if (v != null && typeof v === "object" && !Array.isArray(v)) {
+    return v as Record<string, unknown>;
+  }
+  return {};
 }
 
 function str(v: unknown): string {
