@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.1
 
 - Auth pre-binding admin surface: `getAuthMode`, `setAuthMode`, `createResourceControlAssertion` (project `X-API-Key` only; no Auth payment signing).
 - P1 payment setup: `ensurePaymentReadiness`, `createPermit2Approval`, plus `canonicalPaymentReadyKey` / `canonicalPermit2SetupKey` and `isFundRequired` / `isLegacyPaymentForbidden`.
