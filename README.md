@@ -14,7 +14,7 @@ Aligned with [`agent-wallet-go`](../agent-wallet-go/) on method surface and erro
 ## Install
 
 ```bash
-npm install @botchainlabs/agent-wallet@0.1.1
+npm install @botchainlabs/agent-wallet@0.2.0
 ```
 
 Requires **Node.js ≥ 20** (native `fetch`).
