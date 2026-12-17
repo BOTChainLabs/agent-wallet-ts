@@ -92,6 +92,7 @@ Distinguish `user_op_hash` (ERC-4337) from `tx_hash` (on-chain transaction). HTT
 | `transfer` / `getUserOperation` | Transfer and UserOp lookup |
 | `getAuthMode` / `setAuthMode` | `GET` / `PUT .../auth-mode` |
 | `createResourceControlAssertion` | `POST /v1/auth-resource-control-assertions` |
+| `createWalletExitAssertion` | `POST /v1/auth-wallet-exit-assertions` (pre-bind Auth exit) |
 | `ensurePaymentReadiness` | `POST .../payment-readiness` (200 READY / 202 setup) |
 | `createPermit2Approval` | `POST .../payment-setup/permit2-approval` |
 

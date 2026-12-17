@@ -329,6 +329,46 @@ describe("resource-control assertion", () => {
     expect(second.replayed).toBe(true);
   });
 
+  it("creates and replays wallet exit assertion", async () => {
+    const exitAssertion = "eyJhbGciOiJFZERTQSJ9.exit.sig";
+    let hits = 0;
+    const srv = await withServer(async (req, res, url) => {
+      expect(req.method).toBe("POST");
+      expect(url.pathname).toBe("/v1/auth-wallet-exit-assertions");
+      expect(req.headers["idempotency-key"]).toBe("idem-exit-1");
+      assertNoAuthCredentialHeaders(req);
+      const body = JSON.parse(await readBody(req)) as Record<string, unknown>;
+      expect(body.wallet_id).toBe("wlt_1");
+      expect(body.auth_project_id).toBe("aprj_1");
+      hits += 1;
+      json(res, hits === 1 ? 201 : 200, {
+        wallet_exit_assertion: exitAssertion,
+        wallet_id: "wlt_1",
+        wallet_project_id: "wprj_1",
+        auth_project_id: "aprj_1",
+        purpose: "DISABLE_AGENT_AUTH",
+        expires_at: "2026-03-17T12:05:00Z",
+        replayed: hits > 1,
+      });
+    });
+    closes.push(srv.close);
+
+    const c = localClient(srv.baseUrl);
+    const input = {
+      walletId: "wlt_1",
+      authProjectId: "aprj_1",
+      idempotencyKey: "idem-exit-1",
+    };
+    const first = await c.createWalletExitAssertion(input);
+    expect(first.walletExitAssertion).toBe(exitAssertion);
+    expect(first.replayed).toBe(false);
+    expect(first.purpose).toBe("DISABLE_AGENT_AUTH");
+
+    const second = await c.createWalletExitAssertion(input);
+    expect(second.walletExitAssertion).toBe(exitAssertion);
+    expect(second.replayed).toBe(true);
+  });
+
   it("surfaces idempotency key conflicts", async () => {
     const srv = await withServer((_req, res) => {
       json(res, 409, {

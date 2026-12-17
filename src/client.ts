@@ -26,6 +26,8 @@ import type {
   CreatePermit2ApprovalInput,
   CreatePermit2ApprovalResult,
   CreateResourceControlAssertionInput,
+  CreateWalletExitAssertionInput,
+  WalletExitAssertionResult,
   CreateWalletInput,
   ResourceControlAssertionResult,
   CreateWalletResult,
@@ -462,6 +464,39 @@ export class WalletClient {
       },
     );
     return mapResourceControlAssertion(raw);
+  }
+
+  /**
+   * Issue a purpose-limited exit authorization for Auth pre-bind
+   * DisablePaymentProtection (`WALLET_DIRECT`). Path is global
+   * `/v1/auth-wallet-exit-assertions`. Expects 201 on first success and 200 on replay.
+   * Uses project X-API-Key only — never Controller Key.
+   */
+  async createWalletExitAssertion(
+    input: CreateWalletExitAssertionInput,
+  ): Promise<WalletExitAssertionResult> {
+    requireId(input.idempotencyKey, ErrMissingIdempotencyKey);
+    const walletId = input.walletId?.trim() ?? "";
+    const authProjectId = input.authProjectId?.trim() ?? "";
+    if (!walletId) {
+      throw new WalletClientError("wallet: wallet_id is required");
+    }
+    if (!authProjectId) {
+      throw new WalletClientError("wallet: auth_project_id is required");
+    }
+    const raw = await this.#doJson<Record<string, unknown>>(
+      "POST",
+      "/v1/auth-wallet-exit-assertions",
+      {
+        idempotencyKey: input.idempotencyKey,
+        body: {
+          wallet_id: walletId,
+          auth_project_id: authProjectId,
+        },
+        okStatuses: [200, 201],
+      },
+    );
+    return mapWalletExitAssertion(raw);
   }
 
   /**
@@ -1121,6 +1156,20 @@ function mapResourceControlAssertion(
     resource: asRecord(raw.resource),
     grant: asRecord(raw.grant),
     grantLimits: asRecord(raw.grant_limits),
+    expiresAt: str(raw.expires_at),
+    replayed: Boolean(raw.replayed),
+  };
+}
+
+function mapWalletExitAssertion(
+  raw: Record<string, unknown>,
+): WalletExitAssertionResult {
+  return {
+    walletExitAssertion: str(raw.wallet_exit_assertion),
+    walletId: str(raw.wallet_id),
+    walletProjectId: str(raw.wallet_project_id),
+    authProjectId: str(raw.auth_project_id),
+    purpose: str(raw.purpose),
     expiresAt: str(raw.expires_at),
     replayed: Boolean(raw.replayed),
   };

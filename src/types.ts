@@ -330,6 +330,28 @@ export type ResourceControlAssertionResult = {
 };
 
 /**
+ * POST /v1/auth-wallet-exit-assertions.
+ * `authProjectId` is the Auth Controller project that will call DisablePaymentProtection.
+ * Uses project X-API-Key only — never Controller Key.
+ */
+export type CreateWalletExitAssertionInput = {
+  walletId: string;
+  authProjectId: string;
+  idempotencyKey: string;
+};
+
+/** Hand `walletExitAssertion` to Auth DisablePaymentProtection for pre-bind exit. */
+export type WalletExitAssertionResult = {
+  walletExitAssertion: string;
+  walletId: string;
+  walletProjectId: string;
+  authProjectId: string;
+  purpose: string;
+  expiresAt: string;
+  replayed: boolean;
+};
+
+/**
  * POST /v1/wallets/{walletId}/payment-readiness.
  * `idempotencyKey` must be `canonicalPaymentReadyKey(walletId, chainId, asset)`.
  */
