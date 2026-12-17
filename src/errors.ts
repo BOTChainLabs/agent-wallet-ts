@@ -20,6 +20,9 @@ export const ErrorCode = {
   DeploymentSubmissionUnavailable: "DEPLOYMENT_SUBMISSION_UNAVAILABLE",
   InternalError: "INTERNAL_ERROR",
   NotImplemented: "NOT_IMPLEMENTED",
+  SetupInProgress: "SETUP_IN_PROGRESS",
+  FundRequired: "FUND_REQUIRED",
+  LegacyPaymentForbidden: "LEGACY_PAYMENT_FORBIDDEN",
 } as const;
 
 export type ErrorCode = (typeof ErrorCode)[keyof typeof ErrorCode];
@@ -187,6 +190,21 @@ export function isSubmissionUnknown(err: unknown): boolean {
     err instanceof WalletApiError &&
     err.deployment !== undefined &&
     err.deployment.submissionUnknown === true
+  );
+}
+
+/** 422 FUND_REQUIRED (Kernel needs USDT / BOT gas for setup). */
+export function isFundRequired(err: unknown): boolean {
+  return (
+    err instanceof WalletApiError && err.errorCode === ErrorCode.FundRequired
+  );
+}
+
+/** LEGACY_PAYMENT_FORBIDDEN under AGENT_AUTH_REQUIRED. */
+export function isLegacyPaymentForbidden(err: unknown): boolean {
+  return (
+    err instanceof WalletApiError &&
+    err.errorCode === ErrorCode.LegacyPaymentForbidden
   );
 }
 

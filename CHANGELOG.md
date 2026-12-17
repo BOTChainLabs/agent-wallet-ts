@@ -1,7 +1,9 @@
 # Changelog
 
-## 0.1.1
+## 0.2.0
 
+- Auth pre-binding admin surface: `getAuthMode`, `setAuthMode`, `createResourceControlAssertion` (project `X-API-Key` only; no Auth payment signing).
+- P1 payment setup: `ensurePaymentReadiness`, `createPermit2Approval`, plus `canonicalPaymentReadyKey` / `canonicalPermit2SetupKey` and `isFundRequired` / `isLegacyPaymentForbidden`.
 - Remove public `callbackUrl` from create-wallet input (external projects must not set `callback_url`).
 - Require absolute HTTPS `baseUrl`; opt-in `allowHttpLocalhost` for loopback HTTP only.
 - Reject `baseUrl` values that include a query string (path join would otherwise absorb `/v1/...` into the query).

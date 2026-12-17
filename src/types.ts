@@ -60,6 +60,37 @@ export const RequestSource = {
 } as const;
 export type RequestSource = (typeof RequestSource)[keyof typeof RequestSource];
 
+/**
+ * Wallet protection modes (GET/PUT .../auth-mode).
+ * `setAuthMode("AGENT_AUTH_REQUIRED")` is pre-binding wallet admin state —
+ * not Auth SwitchToAuthPaymentMode (that lives in the Auth SDK).
+ */
+export const AuthMode = {
+  Legacy: "LEGACY",
+  AgentAuthRequired: "AGENT_AUTH_REQUIRED",
+} as const;
+export type AuthMode = (typeof AuthMode)[keyof typeof AuthMode];
+
+export const AuthModeSource = {
+  Migration: "MIGRATION",
+  Manual: "MANUAL",
+} as const;
+export type AuthModeSource =
+  (typeof AuthModeSource)[keyof typeof AuthModeSource];
+
+/** Must be sent as `confirmation` when setting LEGACY. */
+export const AuthModeDowngradeConfirm = "DISABLE_AGENT_AUTH";
+
+export const PaymentReadinessStatus = {
+  Ready: "READY",
+  SetupInProgress: "SETUP_IN_PROGRESS",
+} as const;
+export type PaymentReadinessStatus =
+  (typeof PaymentReadinessStatus)[keyof typeof PaymentReadinessStatus];
+
+/** Only allowance policy Wallet Service accepts for Permit2 setup. */
+export const Permit2ApprovalPolicy = "K0_CONFIGURED_LIMIT";
+
 export const ChainId = {
   BohrTestnet: 968,
   BOTMainnet: 677,
@@ -251,4 +282,119 @@ export type WaitForDeploymentOptions = {
   /** Poll interval in ms (default 2_000). Bounded by the wait timeout. */
   pollIntervalMs?: number;
   signal?: AbortSignal;
+};
+
+/**
+ * PUT /v1/wallets/{walletId}/auth-mode.
+ * `idempotencyKey` is required (header); SDK never invents one.
+ * `confirmation` must be DISABLE_AGENT_AUTH when authMode is LEGACY.
+ */
+export type SetAuthModeInput = {
+  walletId: string;
+  authMode: "LEGACY" | "AGENT_AUTH_REQUIRED" | string;
+  reason: string;
+  confirmation?: string;
+  idempotencyKey: string;
+};
+
+/** GET/PUT .../auth-mode response. `updatedAt` may be null for migration defaults. */
+export type AuthModeView = {
+  walletId: string;
+  authMode: string;
+  authModeSource: string;
+  updatedAt: string | null;
+  replayed: boolean;
+};
+
+/**
+ * POST /v1/auth-resource-control-assertions.
+ * `resource` / `grant` / `grantLimits` must match the Auth binding challenge;
+ * do not invent payer.
+ */
+export type CreateResourceControlAssertionInput = {
+  challengeToken: string;
+  resource: Record<string, unknown>;
+  grant: Record<string, unknown>;
+  grantLimits: Record<string, unknown>;
+  idempotencyKey: string;
+};
+
+/** Assertion API response. Hand `resourceControlAssertion` to Auth CreateBinding. */
+export type ResourceControlAssertionResult = {
+  resourceControlAssertion: string;
+  resource: Record<string, unknown>;
+  grant: Record<string, unknown>;
+  grantLimits: Record<string, unknown>;
+  expiresAt: string;
+  replayed: boolean;
+};
+
+/**
+ * POST /v1/auth-wallet-exit-assertions.
+ * `authProjectId` is the Auth Controller project that will call DisablePaymentProtection.
+ * Uses project X-API-Key only — never Controller Key.
+ */
+export type CreateWalletExitAssertionInput = {
+  walletId: string;
+  authProjectId: string;
+  idempotencyKey: string;
+};
+
+/** Hand `walletExitAssertion` to Auth DisablePaymentProtection for pre-bind exit. */
+export type WalletExitAssertionResult = {
+  walletExitAssertion: string;
+  walletId: string;
+  walletProjectId: string;
+  authProjectId: string;
+  purpose: string;
+  expiresAt: string;
+  replayed: boolean;
+};
+
+/**
+ * POST /v1/wallets/{walletId}/payment-readiness.
+ * `idempotencyKey` must be `canonicalPaymentReadyKey(walletId, chainId, asset)`.
+ */
+export type PaymentReadinessInput = {
+  walletId: string;
+  chainId: number;
+  /** Configured USDT address. */
+  asset: string;
+  /** Non-zero; used for PAYMENT/ALL allowlist check. */
+  receiver: string;
+  idempotencyKey: string;
+};
+
+/**
+ * Readiness answer. READY → HTTP 200; SETUP_IN_PROGRESS → HTTP 202
+ * (Approve outstanding). Both are success responses from this SDK method.
+ */
+export type PaymentReadinessResult = {
+  status: string;
+  userOpHash?: string;
+  replayed?: boolean;
+};
+
+/**
+ * POST .../payment-setup/permit2-approval.
+ * Body must not include target/spender/amount/calldata.
+ * `idempotencyKey` must be `canonicalPermit2SetupKey(walletId, chainId, asset)`.
+ * Prefer calling before `setAuthMode("AGENT_AUTH_REQUIRED")`.
+ */
+export type CreatePermit2ApprovalInput = {
+  walletId: string;
+  /** Must equal the API Key's project. */
+  payerProjectId: string;
+  chainId: number;
+  asset: string;
+  /** Defaults to Permit2ApprovalPolicy when omitted. */
+  approvalPolicy?: string;
+  approvalId: string;
+  idempotencyKey: string;
+};
+
+/** Unwrapped permit2-approval response envelope. */
+export type CreatePermit2ApprovalResult = {
+  userOperation: UserOp;
+  replayed: boolean;
 };

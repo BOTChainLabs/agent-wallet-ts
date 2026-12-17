@@ -1,7 +1,7 @@
 {
   "name": "@botchainlabs/agent-wallet",
-  "version": "0.1.1",
-  "description": "BOT Chain server-side wallet SDK (TypeScript): project API Key, account-funded deploy, allowlist, restricted transfers",
+  "version": "0.2.0",
+  "description": "BOT Chain server-side wallet SDK (TypeScript): project API Key, account-funded deploy, allowlist, restricted transfers, auth-mode / assertions / payment readiness",
   "license": "MIT",
   "repository": {
     "type": "git",

@@ -855,9 +855,12 @@ describe("helpers", () => {
     expect(isRetryable(aborted)).toBe(false);
   });
 
-  it("has no sponsorship methods on WalletClient", () => {
+  it("has no sponsorship or Auth payment-signing methods on WalletClient", () => {
     const proto = WalletClient.prototype as unknown as Record<string, unknown>;
     expect(proto.provision).toBeUndefined();
     expect(proto.sponsoredDeploy).toBeUndefined();
+    expect(proto.signAuthPayment).toBeUndefined();
+    expect(proto.createX402Authorization).toBeUndefined();
+    expect(proto.switchToAuthPaymentMode).toBeUndefined();
   });
 });
