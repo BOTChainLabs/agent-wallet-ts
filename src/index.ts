@@ -1,7 +1,11 @@
 /** BOT Chain server-side wallet SDK (`@botchainlabs/agent-wallet`). */
 
 export { WalletClient } from "./client.js";
-export { generateIdempotencyKey } from "./idempotency.js";
+export {
+  generateIdempotencyKey,
+  canonicalPaymentReadyKey,
+  canonicalPermit2SetupKey,
+} from "./idempotency.js";
 export {
   ErrorCode,
   ErrMissingApiKey,
@@ -20,18 +24,30 @@ export {
   isDeploymentInProgress,
   isWalletAlreadyDeployed,
   isSubmissionUnknown,
+  isFundRequired,
+  isLegacyPaymentForbidden,
 } from "./errors.js";
 export type {
   AccountFundedDeployment,
   AllowlistEntry,
   AllowlistInput,
+  AuthModeView,
   BalanceSummary,
   ChainSnapshot,
+  CreatePermit2ApprovalInput,
+  CreatePermit2ApprovalResult,
+  CreateResourceControlAssertionInput,
+  CreateWalletExitAssertionInput,
   CreateWalletInput,
+  ResourceControlAssertionResult,
+  WalletExitAssertionResult,
   CreateWalletResult,
   DeploymentQuote,
   NextAction,
+  PaymentReadinessInput,
+  PaymentReadinessResult,
   RequestOptions,
+  SetAuthModeInput,
   TokenBalanceView,
   TransferInput,
   UserOp,
@@ -42,9 +58,14 @@ export type {
 } from "./types.js";
 export {
   AllowlistStatus,
+  AuthMode,
+  AuthModeDowngradeConfirm,
+  AuthModeSource,
   ChainId,
   DeploymentGasPolicy,
   DeploymentStatus,
+  PaymentReadinessStatus,
+  Permit2ApprovalPolicy,
   RequestSource,
   TokenBOTNative,
   UserOpStatus,
